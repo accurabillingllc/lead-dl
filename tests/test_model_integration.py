@@ -68,14 +68,36 @@ class ModelIntegrationTests(unittest.TestCase):
 
                     async with service.lifespan(service.app):
                         status, prediction = await request("POST", "/predict", {
-                            "customer_id": "test", "message": sample, "confirmed_label": "hot"
+                            "customer_id": "test", "message": sample
                         })
                         self.assertEqual(status, 200)
-                        self.assertTrue(prediction["training_queued"])
+                        self.assertFalse(prediction["training_queued"])
+                        original = prediction["label"]
+                        status, result = await request("POST", "/correct", {
+                            "id": prediction["id"], "corrected_label": original
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertFalse(result["training_queued"])
+                        self.assertEqual(result["label"], original)
+                        status, same = await request("POST", "/predict", {
+                            "customer_id": "same", "message": sample, "confirmed_label": original
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertFalse(same["training_queued"])
+                        self.assertEqual(service.training_status()["feedback_revision"], 0)
+                        first = next(label for label in ("cold", "warm", "hot") if label != original)
+                        second = next(label for label in ("cold", "warm", "hot")
+                                      if label not in (original, first))
+                        status, result = await request("POST", "/correct", {
+                            "id": prediction["id"], "corrected_label": first
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertTrue(result["training_queued"])
+                        self.assertEqual(result["label"], first)
                         state = await wait_for_revision(1)
                         self.assertEqual(state["trained_examples"], 1)
                         status, result = await request("POST", "/correct", {
-                            "id": prediction["id"], "corrected_label": "warm"
+                            "id": prediction["id"], "corrected_label": second
                         })
                         self.assertEqual(status, 200)
                         self.assertTrue(result["training_queued"])
@@ -109,7 +131,7 @@ class ModelIntegrationTests(unittest.TestCase):
                             "SELECT corrected_label, outcome FROM messages WHERE id = ?",
                             (prediction["id"],)
                         ).fetchone()
-                        self.assertEqual(row["corrected_label"], "warm")
+                        self.assertEqual(row["corrected_label"], second)
                         self.assertEqual(row["outcome"], "bought")
 
                 asyncio.run(exercise())

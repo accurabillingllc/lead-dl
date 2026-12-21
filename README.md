@@ -8,7 +8,7 @@ Yeh project customer ke message ko dekh kar batata hai ke lead kitni interested 
 2. XLM-RoBERTa model text ki hot, warm aur cold probabilities nikalta hai.
 3. API conversation ki activity ke points add karti hai.
 4. Final label aur score response mein milte hain. Prediction `leads.db` mein save ho jati hai.
-5. Baad mein `/correct` se sahi label aur `/outcome` se sale ka result record kar sakte hain. Sahi label milne par background learning bhi chalti hai.
+5. Agar label galat ho to `/correct` se badal sakte hain. Badle hue label se background learning chalti hai. `/outcome` sale ka result save karta hai.
 
 Yeh FastAPI service hai. Browser mein API ka interactive page `http://127.0.0.1:8000/docs` par milta hai.
 
@@ -138,7 +138,9 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/outcome' `
   -Body (@{ id = $prediction.id; outcome = 'bought' } | ConvertTo-Json)
 ```
 
-`/correct` se sahi label save hota hai aur background learning ke liye queue hota hai. Label `cold`, `warm` ya `hot` hona chahiye. Original prediction aur score apni jagah rehte hain. `/outcome` sale ka result save karta hai aur training trigger nahi karta.
+`/correct` se label badalne par background learning queue hoti hai. Label `cold`, `warm` ya `hot` hona chahiye. Agar label pehle se prediction jaisa hai to training queue nahi hoti. Original prediction aur score apni jagah rehte hain. `/outcome` sale ka result save karta hai aur training trigger nahi karta.
+
+`/predict` ka label seedha response mein milta hai. `/correct` apne response mein prediction ki `id` aur corrected `label` bhi deta hai. Agar koi external workflow corrected label aage bhejta hai to woh is response ko use kar sakta hai.
 
 ### Endpoint summary
 
@@ -152,11 +154,11 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/outcome' `
 
 ## Automatic background learning
 
-API aane wale messages ko foran score karti hai. Sirf message milne se uska sahi label maloom nahi hota. Learning tab hoti hai jab aap verified label dein.
+API aane wale messages ko foran score karke label return karti hai. Agar aap kuch na badlein to label waise hi rehta hai aur us message se training nahi hoti.
 
 1. `/docs` mein `POST /correct` kholein aur **Try it out** par click karein.
 2. `/predict` se mili prediction ki `id` aur sahi `corrected_label` bhejein.
-3. **Execute** ke baad background worker reviewed examples se classification head update karta hai.
+3. **Execute** ke baad label original prediction se alag ho to background worker classification head update karta hai.
 4. `GET /training/status` mein `pending`, `training`, `active_revision` aur `last_error` dekh sakte hain. Training complete hone par nayi predictions updated head use karti hain.
 
 Misal
@@ -168,7 +170,7 @@ Misal
 }
 ```
 
-Agar message ke saath pehle se confirmed label available hai to `POST /predict` mein optional `confirmed_label` bhi bhej sakte hain.
+Agar message ke saath pehle se confirmed label available hai to `POST /predict` mein optional `confirmed_label` bhi bhej sakte hain. Training tabhi queue hogi jab yeh prediction se alag ho.
 
 ```json
 {
@@ -178,11 +180,11 @@ Agar message ke saath pehle se confirmed label available hai to `POST /predict` 
 }
 ```
 
-Model ka apna guessed label verified label ki jagah na bhejein. Bina feedback ke messages save aur score hote hain, un se training nahi hoti. Agar ek hi prediction ka label dobara badlein to latest label training mein use hota hai.
+Bina correction ke messages save aur score hote hain, un se training nahi hoti. Agar ek hi prediction ka label dobara badlein to latest correction training mein use hoti hai. Original label par wapas jane se purani correction hata kar head dobara banaya jata hai.
 
-Background worker XLM-RoBERTa ke frozen features par chhota classification head train karta hai. Pura Transformer har message par fine-tune nahi hota. Head ko existing reviewed labels se dobara banaya jata hai aur complete hone par SQLite mein save karke use kiya jata hai. Restart ke baad bhi saved head load hota hai. Data barhne par rebuild mein zyada waqt lag sakta hai. Reviewed labels ki quality aur model ki performance ko waqt ke saath check karein.
+Background worker XLM-RoBERTa ke frozen features par chhota classification head train karta hai. Pura Transformer har message par fine-tune nahi hota. Head ko badle hue labels se dobara banaya jata hai aur complete hone par SQLite mein save karke use kiya jata hai. Restart ke baad bhi saved head load hota hai. Data barhne par rebuild mein zyada waqt lag sakta hai. Corrections ki quality aur model ki performance ko waqt ke saath check karein.
 
-Pehle se maujood valid `corrected_label` records pehli startup par training mein shamil ho sakte hain. Purane records ke features na hon to unhein banane mein waqt lag sakta hai.
+Pehle se maujood valid `corrected_label` records training mein shamil ho sakte hain jab woh original label se alag hon. Purane records ke features na hon to unhein banane mein waqt lag sakta hai.
 
 ### VPS par update
 

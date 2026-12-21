@@ -1,4 +1,4 @@
-"""Background adaptation of the classification head using confirmed labels."""
+"""Background adaptation of the classification head using corrected labels."""
 
 import logging
 import sqlite3
@@ -15,6 +15,11 @@ BATCH_SIZE = 32
 EPOCHS = 4
 LEARNING_RATE = 0.01
 BASE_REGULARIZATION = 0.1
+CORRECTION_POLICY = 2
+CHANGED_LABEL = """
+    lower(trim(m.corrected_label)) IN ('cold', 'warm', 'hot')
+    AND lower(trim(m.corrected_label)) != coalesce(lower(trim(m.label)), '')
+"""
 
 
 def connect_database(path):
@@ -43,6 +48,7 @@ def initialize_database(path, fingerprint):
             );
             CREATE TABLE IF NOT EXISTS online_training (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                correction_policy INTEGER NOT NULL DEFAULT 2,
                 feedback_revision INTEGER NOT NULL DEFAULT 0,
                 trained_revision INTEGER NOT NULL DEFAULT 0,
                 model_fingerprint TEXT,
@@ -53,15 +59,49 @@ def initialize_database(path, fingerprint):
                 last_error TEXT
             );
         """)
-        with connection:
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(online_training)")
+        }
+        if "correction_policy" not in columns:
             connection.execute("""
+                ALTER TABLE online_training
+                ADD COLUMN correction_policy INTEGER NOT NULL DEFAULT 1
+            """)
+        with connection:
+            connection.execute(f"""
                 INSERT OR IGNORE INTO online_training
-                    (id, feedback_revision, model_fingerprint)
-                SELECT 1, CASE WHEN EXISTS (
+                    (id, correction_policy, feedback_revision, model_fingerprint)
+                SELECT 1, ?, CASE WHEN EXISTS (
+                    SELECT 1 FROM messages AS m WHERE {CHANGED_LABEL}
+                ) THEN 1 ELSE 0 END, ?
+            """, (CORRECTION_POLICY, fingerprint))
+            policy = connection.execute(
+                "SELECT correction_policy FROM online_training WHERE id = 1"
+            ).fetchone()["correction_policy"]
+            if policy < CORRECTION_POLICY:
+                # Earlier versions also trained on confirmations of the original label.
+                # Preserve those records and rebuild only if they affected the head.
+                confirmations = connection.execute("""
                     SELECT 1 FROM messages
                     WHERE lower(trim(corrected_label)) IN ('cold', 'warm', 'hot')
-                ) THEN 1 ELSE 0 END, ?
-            """, (fingerprint,))
+                      AND lower(trim(corrected_label)) = lower(trim(label))
+                    LIMIT 1
+                """).fetchone()
+                if confirmations:
+                    corrections = connection.execute(f"""
+                        SELECT 1 FROM messages AS m WHERE {CHANGED_LABEL} LIMIT 1
+                    """).fetchone()
+                    connection.execute("""
+                        UPDATE online_training
+                        SET feedback_revision = CASE WHEN ? THEN feedback_revision + 1 ELSE 0 END,
+                            trained_revision = 0, weights = NULL, bias = NULL,
+                            example_count = 0, updated_at = NULL, last_error = NULL
+                        WHERE id = 1
+                    """, (bool(corrections),))
+                connection.execute(
+                    "UPDATE online_training SET correction_policy = ? WHERE id = 1",
+                    (CORRECTION_POLICY,)
+                )
             row = connection.execute(
                 "SELECT model_fingerprint FROM online_training WHERE id = 1"
             ).fetchone()
@@ -88,15 +128,22 @@ def record_correction(connection, message_id, label):
     """Return None for a missing ID, False for unchanged feedback, or True."""
     if label not in LABELS:
         raise ValueError("Label must be cold, warm, or hot")
-    cursor = connection.execute("""
-        UPDATE messages SET corrected_label = ?
-        WHERE id = ? AND (corrected_label IS NULL OR corrected_label != ?)
-    """, (label, message_id, label))
-    if cursor.rowcount == 0:
-        exists = connection.execute(
-            "SELECT 1 FROM messages WHERE id = ?", (message_id,)
-        ).fetchone()
-        return False if exists else None
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    row = connection.execute(
+        "SELECT label, corrected_label FROM messages WHERE id = ?", (message_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    original = (row["label"] or "").strip().lower()
+    previous = (row["corrected_label"] or "").strip().lower()
+    previous = previous if previous in LABELS and previous != original else None
+    desired = label if label != original else None
+    if previous == desired:
+        return False
+    connection.execute(
+        "UPDATE messages SET corrected_label = ? WHERE id = ?", (desired, message_id)
+    )
     connection.execute("""
         UPDATE online_training
         SET feedback_revision = feedback_revision + 1, last_error = NULL
@@ -250,11 +297,11 @@ class OnlineLearner:
         # Older predictions may predate feature storage.
         while not self._stop.is_set():
             with closing(connect_database(self.db_path)) as connection:
-                rows = connection.execute("""
+                rows = connection.execute(f"""
                     SELECT m.id, m.message FROM messages AS m
                     LEFT JOIN message_features AS f
                       ON f.message_id = m.id AND f.model_fingerprint = ?
-                    WHERE lower(trim(m.corrected_label)) IN ('cold', 'warm', 'hot')
+                    WHERE {CHANGED_LABEL}
                       AND f.message_id IS NULL
                     ORDER BY m.id LIMIT ?
                 """, (self.fingerprint, BATCH_SIZE)).fetchall()
@@ -279,13 +326,12 @@ class OnlineLearner:
             for epoch in range(EPOCHS):
                 last_id = 0
                 while not self._stop.is_set():
-                    rows = connection.execute("""
+                    rows = connection.execute(f"""
                         SELECT m.id, lower(trim(m.corrected_label)) AS label, f.vector
                         FROM messages AS m
                         JOIN message_features AS f
                           ON f.message_id = m.id AND f.model_fingerprint = ?
-                        WHERE m.id > ?
-                          AND lower(trim(m.corrected_label)) IN ('cold', 'warm', 'hot')
+                        WHERE m.id > ? AND {CHANGED_LABEL}
                         ORDER BY m.id LIMIT ?
                     """, (self.fingerprint, last_id, BATCH_SIZE)).fetchall()
                     if not rows:

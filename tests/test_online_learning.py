@@ -48,7 +48,7 @@ class OnlineLearningTests(unittest.TestCase):
         with closing(connect_database(self.db_path)) as connection:
             with connection:
                 cursor = connection.execute(
-                    "INSERT INTO messages (message) VALUES (?)", (message,)
+                    "INSERT INTO messages (message, label) VALUES (?, ?)", (message, "warm")
                 )
                 message_id = cursor.lastrowid
                 if save:
@@ -75,10 +75,12 @@ class OnlineLearningTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"Training did not reach revision {revision}: {self.learner.status()}")
 
-    def test_only_confirmed_feedback_trains_and_edits_replace_it(self):
+    def test_only_changed_labels_train_and_edits_replace_them(self):
         learner = self.make_learner()
         learner.start()
         message_id = self.add_message()
+        self.assertEqual(learner.status()["feedback_revision"], 0)
+        self.assertFalse(self.correct(message_id, "warm"))
         self.assertEqual(learner.status()["feedback_revision"], 0)
         self.assertTrue(self.correct(message_id, "hot"))
         status = self.wait_for_revision(1)
@@ -94,6 +96,12 @@ class OnlineLearningTests(unittest.TestCase):
         self.assertEqual(status["trained_examples"], 1)
         logits, _ = learner.score(features, self.bias)
         self.assertGreater(softmax(logits)[0], softmax(logits)[2])
+        self.assertTrue(self.correct(message_id, "warm"))
+        status = self.wait_for_revision(3)
+        self.assertEqual(status["trained_examples"], 0)
+        logits, _ = learner.score(features, self.bias)
+        np.testing.assert_allclose(logits, self.bias)
+        self.assertFalse(self.correct(message_id, "warm"))
         self.assertIsNone(self.correct(9999, "hot"))
         self.assertEqual(self.extracted, [])
 
@@ -101,7 +109,7 @@ class OnlineLearningTests(unittest.TestCase):
         learner = self.make_learner()
         learner.start()
         message_id = self.add_message()
-        self.correct(message_id, "warm")
+        self.correct(message_id, "hot")
         self.wait_for_revision(1)
         features = np.array([1.0, 0.0, 0.0], dtype=np.float32)
         before, _ = learner.score(features, self.bias)
@@ -124,8 +132,8 @@ class OnlineLearningTests(unittest.TestCase):
                 )
             """)
             connection.execute(
-                "INSERT INTO messages (message, corrected_label) VALUES (?, ?)",
-                ("legacy message", "hot")
+                "INSERT INTO messages (message, label, corrected_label) VALUES (?, ?, ?)",
+                ("legacy message", "cold", "hot")
             )
             connection.commit()
         learner = self.make_learner()
@@ -161,6 +169,30 @@ class OnlineLearningTests(unittest.TestCase):
         with closing(connect_database(self.db_path)) as connection:
             with self.assertRaises(ValueError):
                 record_correction(connection, 1, "unknown")
+
+    def test_previous_confirmations_are_excluded_on_upgrade(self):
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.executescript("""
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY, message TEXT, label TEXT, corrected_label TEXT
+                );
+                CREATE TABLE online_training (
+                    id INTEGER PRIMARY KEY, feedback_revision INTEGER NOT NULL DEFAULT 0,
+                    trained_revision INTEGER NOT NULL DEFAULT 0, model_fingerprint TEXT,
+                    weights BLOB, bias BLOB, example_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT, last_error TEXT
+                );
+                INSERT INTO messages VALUES (1, 'confirmed', 'cold', 'cold');
+                INSERT INTO messages VALUES (2, 'changed', 'cold', 'hot');
+                INSERT INTO online_training (id, feedback_revision, trained_revision,
+                    model_fingerprint, weights, bias, example_count)
+                VALUES (1, 2, 2, 'base-one', X'01', X'01', 2);
+            """)
+        learner = self.make_learner()
+        learner.start()
+        state = self.wait_for_revision(3)
+        self.assertEqual(state["trained_examples"], 1)
+        self.assertEqual(self.extracted, ["changed"])
 
 
 if __name__ == "__main__":

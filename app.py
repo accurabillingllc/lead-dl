@@ -196,7 +196,12 @@ def correct(c: Correction):
                 raise HTTPException(status_code=404, detail="Prediction ID not found")
     if changed:
         learner.notify()
-    return {"ok": True, "training_queued": changed}
+    return {
+        "ok": True,
+        "id": c.id,
+        "label": c.corrected_label,
+        "training_queued": changed,
+    }
 
 
 @app.post("/outcome")
