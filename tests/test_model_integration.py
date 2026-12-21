@@ -1,0 +1,119 @@
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+
+@unittest.skipUnless(os.environ.get("RUN_MODEL_TESTS") == "1", "requires the local model")
+class ModelIntegrationTests(unittest.TestCase):
+    def test_prediction_correction_and_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "test.db"
+            with patch.dict(os.environ, {"LEADS_DB_PATH": str(db_path)}):
+                import app as service
+
+                async def request(method, path, payload=None):
+                    body = json.dumps(payload).encode() if payload is not None else b""
+                    messages = []
+                    received = False
+
+                    async def receive():
+                        nonlocal received
+                        if received:
+                            return {"type": "http.disconnect"}
+                        received = True
+                        return {"type": "http.request", "body": body, "more_body": False}
+
+                    async def send(message):
+                        messages.append(message)
+
+                    scope = {
+                        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                        "method": method, "path": path, "raw_path": path.encode(),
+                        "query_string": b"", "scheme": "http", "root_path": "",
+                        "headers": [(b"content-type", b"application/json")],
+                        "client": ("127.0.0.1", 12345), "server": ("test", 80),
+                    }
+                    await service.app(scope, receive, send)
+                    status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+                    content = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+                    return status, json.loads(content)
+
+                async def wait_for_revision(revision):
+                    deadline = time.monotonic() + 60
+                    while time.monotonic() < deadline:
+                        state = service.training_status()
+                        if state["active_revision"] == revision and not state["pending"]:
+                            return state
+                        await asyncio.sleep(0.1)
+                    self.fail(f"Training did not finish: {service.training_status()}")
+
+                async def exercise():
+                    paths = service.app.openapi()["paths"]
+                    self.assertIn("/training/status", paths)
+                    self.assertIn("/correct", paths)
+                    sample = "payment kaise karun? main abhi order confirm karta hun"
+                    features, logits = service.extract_features(sample)
+                    inputs = service.tokenizer(sample.lower(), return_tensors="pt", truncation=True)
+                    with service.torch.inference_mode():
+                        expected = service.model(**inputs).logits[0].float().cpu().numpy()
+                    np.testing.assert_allclose(logits, expected, rtol=1e-5, atol=1e-5)
+
+                    async with service.lifespan(service.app):
+                        status, prediction = await request("POST", "/predict", {
+                            "customer_id": "test", "message": sample, "confirmed_label": "hot"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertTrue(prediction["training_queued"])
+                        state = await wait_for_revision(1)
+                        self.assertEqual(state["trained_examples"], 1)
+                        status, result = await request("POST", "/correct", {
+                            "id": prediction["id"], "corrected_label": "warm"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertTrue(result["training_queued"])
+                        await wait_for_revision(2)
+                        status, later = await request("POST", "/predict", {
+                            "customer_id": "other", "message": sample
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertIn("online-r2", later["model_version"])
+                        self.assertFalse(later["training_queued"])
+                        status, _ = await request("POST", "/correct", {
+                            "id": prediction["id"], "corrected_label": "invalid"
+                        })
+                        self.assertEqual(status, 422)
+                        status, _ = await request("POST", "/correct", {
+                            "id": 999999, "corrected_label": "cold"
+                        })
+                        self.assertEqual(status, 404)
+                        status, _ = await request("POST", "/outcome", {
+                            "id": prediction["id"], "outcome": "bought"
+                        })
+                        self.assertEqual(status, 200)
+                        status, state = await request("GET", "/training/status")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(state["active_revision"], 2)
+
+                    async with service.lifespan(service.app):
+                        self.assertEqual(service.training_status()["active_revision"], 2)
+                    with closing(service.connect_database(db_path)) as connection:
+                        row = connection.execute(
+                            "SELECT corrected_label, outcome FROM messages WHERE id = ?",
+                            (prediction["id"],)
+                        ).fetchone()
+                        self.assertEqual(row["corrected_label"], "warm")
+                        self.assertEqual(row["outcome"], "bought")
+
+                asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

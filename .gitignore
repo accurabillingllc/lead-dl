@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .venv/
 leads.db
+leads.db-*
 lead-dl.zip
 lead-dl.zip.part*
 out/
