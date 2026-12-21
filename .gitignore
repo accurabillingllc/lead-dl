@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+.env.local
+venv/
+.venv/
+leads.db
+lead-dl.zip
+lead-dl.zip.part*
+out/
