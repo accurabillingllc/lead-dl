@@ -174,7 +174,8 @@ class OnlineLearningTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as connection:
             connection.executescript("""
                 CREATE TABLE messages (
-                    id INTEGER PRIMARY KEY, message TEXT, label TEXT, corrected_label TEXT
+                    id INTEGER PRIMARY KEY, message TEXT, label TEXT, corrected_label TEXT,
+                    customer_id TEXT
                 );
                 CREATE TABLE online_training (
                     id INTEGER PRIMARY KEY, feedback_revision INTEGER NOT NULL DEFAULT 0,
@@ -182,8 +183,10 @@ class OnlineLearningTests(unittest.TestCase):
                     weights BLOB, bias BLOB, example_count INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT, last_error TEXT
                 );
-                INSERT INTO messages VALUES (1, 'confirmed', 'cold', 'cold');
-                INSERT INTO messages VALUES (2, 'changed', 'cold', 'hot');
+                INSERT INTO messages (id, message, label, corrected_label)
+                    VALUES (1, 'confirmed', 'cold', 'cold');
+                INSERT INTO messages (id, message, label, corrected_label)
+                    VALUES (2, 'changed', 'cold', 'hot');
                 INSERT INTO online_training (id, feedback_revision, trained_revision,
                     model_fingerprint, weights, bias, example_count)
                 VALUES (1, 2, 2, 'base-one', X'01', X'01', 2);

@@ -67,6 +67,52 @@ class ModelIntegrationTests(unittest.TestCase):
                     np.testing.assert_allclose(logits, expected, rtol=1e-5, atol=1e-5)
 
                     async with service.lifespan(service.app):
+                        status, greeting = await request("POST", "/predict", {
+                            "customer_id": "context-test", "conversation_id": "chat-1",
+                            "message_id": "m1", "message": "Hi"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertEqual(greeting["lead_status"], "cold")
+                        status, purchase = await request("POST", "/predict", {
+                            "customer_id": "context-test", "conversation_id": "chat-1",
+                            "message_id": "m2", "message": "I want to buy today"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertEqual(purchase["lead_status"], "hot")
+                        status, acknowledgment = await request("POST", "/predict", {
+                            "customer_id": "context-test", "conversation_id": "chat-1",
+                            "message_id": "m3", "message": "OK", "reply_to_message_id": "a1",
+                            "history": [
+                                {"role": "agent", "text": "Shall I confirm your order?", "message_id": "a1"},
+                                {"role": "agent", "text": "Would you like more details?", "message_id": "a2"},
+                            ]
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertEqual(acknowledgment["lead_status"], "hot")
+                        self.assertEqual(acknowledgment["reply_context"], "matched")
+                        status, duplicate = await request("POST", "/predict", {
+                            "customer_id": "context-test", "conversation_id": "chat-1",
+                            "message_id": "m3", "message": "OK"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertEqual(duplicate["id"], acknowledgment["id"])
+                        self.assertTrue(duplicate["duplicate"])
+                        status, empty_id = await request("POST", "/predict", {
+                            "customer_id": "empty-id", "message_id": "", "message": "Hi"
+                        })
+                        self.assertEqual(status, 200)
+                        status, another_empty = await request("POST", "/predict", {
+                            "customer_id": "empty-id", "message_id": "  ", "message": "Hi"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertNotEqual(empty_id["id"], another_empty["id"])
+                        status, browsing = await request("POST", "/predict", {
+                            "customer_id": "context-test", "conversation_id": "chat-1",
+                            "message_id": "m4", "message": "I'm just passing time"
+                        })
+                        self.assertEqual(status, 200)
+                        self.assertEqual(browsing["lead_status"], "cold")
+                        self.assertFalse(browsing["training_queued"])
                         status, prediction = await request("POST", "/predict", {
                             "customer_id": "test", "message": sample
                         })

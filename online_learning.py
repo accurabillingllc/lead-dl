@@ -60,9 +60,25 @@ def initialize_database(path, fingerprint):
             );
         """)
         columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(messages)")
+        }
+        for name in (
+            "conversation_id", "external_message_id", "reply_to_message_id",
+            "occurred_at", "context_json", "response_json"
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE messages ADD COLUMN {name} TEXT")
+        connection.executescript("""
+            CREATE INDEX IF NOT EXISTS messages_conversation
+                ON messages (customer_id, conversation_id, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS messages_external_id
+                ON messages (customer_id, conversation_id, external_message_id)
+                WHERE external_message_id IS NOT NULL;
+        """)
+        training_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(online_training)")
         }
-        if "correction_policy" not in columns:
+        if "correction_policy" not in training_columns:
             connection.execute("""
                 ALTER TABLE online_training
                 ADD COLUMN correction_policy INTEGER NOT NULL DEFAULT 1
@@ -106,13 +122,17 @@ def initialize_database(path, fingerprint):
                 "SELECT model_fingerprint FROM online_training WHERE id = 1"
             ).fetchone()
             if row["model_fingerprint"] != fingerprint:
+                corrections = connection.execute(f"""
+                    SELECT 1 FROM messages AS m WHERE {CHANGED_LABEL} LIMIT 1
+                """).fetchone()
                 connection.execute("""
                     UPDATE online_training
-                    SET model_fingerprint = ?, trained_revision = 0,
+                    SET model_fingerprint = ?,
+                        trained_revision = CASE WHEN ? THEN 0 ELSE feedback_revision END,
                         weights = NULL, bias = NULL, example_count = 0,
                         updated_at = NULL, last_error = NULL
                     WHERE id = 1
-                """, (fingerprint,))
+                """, (fingerprint, bool(corrections)))
 
 
 def save_features(connection, message_id, fingerprint, features):
@@ -160,7 +180,8 @@ def softmax(logits):
 
 
 class OnlineLearner:
-    def __init__(self, db_path, fingerprint, labels, base_weights, base_bias, extract_features):
+    def __init__(self, db_path, fingerprint, labels, base_weights, base_bias, extract_features,
+                 extract_training_features=None, method="frozen_transformer_classification_head"):
         if set(labels) != set(LABELS):
             raise ValueError("The base model must have cold, warm, and hot labels")
         self.db_path = db_path
@@ -169,6 +190,8 @@ class OnlineLearner:
         self.base_weights = np.asarray(base_weights, dtype=np.float32).copy()
         self.base_bias = np.asarray(base_bias, dtype=np.float32).copy()
         self.extract_features = extract_features
+        self.extract_training_features = extract_training_features
+        self.method = method
         self._lock = threading.Lock()
         self._head = None
         self._active_revision = 0
@@ -228,7 +251,7 @@ class OnlineLearner:
             "trained_examples": row["example_count"],
             "updated_at": row["updated_at"],
             "last_error": row["last_error"],
-            "method": "frozen_transformer_classification_head",
+            "method": self.method,
         }
 
     def _sync_head(self):
@@ -298,7 +321,7 @@ class OnlineLearner:
         while not self._stop.is_set():
             with closing(connect_database(self.db_path)) as connection:
                 rows = connection.execute(f"""
-                    SELECT m.id, m.message FROM messages AS m
+                    SELECT m.* FROM messages AS m
                     LEFT JOIN message_features AS f
                       ON f.message_id = m.id AND f.model_fingerprint = ?
                     WHERE {CHANGED_LABEL}
@@ -310,7 +333,10 @@ class OnlineLearner:
             for row in rows:
                 if self._stop.is_set():
                     return
-                features, _ = self.extract_features(row["message"])
+                if self.extract_training_features is None:
+                    features, _ = self.extract_features(row["message"])
+                else:
+                    features = self.extract_training_features(row)
                 with closing(connect_database(self.db_path)) as connection:
                     with connection:
                         save_features(connection, row["id"], self.fingerprint, features)

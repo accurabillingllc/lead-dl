@@ -1,167 +1,115 @@
-# Lead DL — Lead Scoring API
+# Lead DL — Conversation-aware Lead Scoring API
 
-Yeh project customer ke message ko dekh kar batata hai ke lead kitni interested lagti hai. API message ko **hot**, **warm** ya **cold** label deti hai aur 0 se 100 tak score banati hai. Message ka text aur conversation ki activity dono score mein shamil hote hain.
+Yeh FastAPI service WhatsApp customer messages ko **Hot**, **Warm** ya **Cold** status deti hai. Ab latest message ke saath recent conversation, replied-to message aur activity ko bhi dekhti hai. Har request ka result SQLite mein save hota hai.
 
-## Project ka flow
+## Kaise kaam karta hai
 
-1. Customer ka message aur `customer_id` `/predict` par bhejein.
-2. XLM-RoBERTa model text ki hot, warm aur cold probabilities nikalta hai.
-3. API conversation ki activity ke points add karti hai.
-4. Final label aur score response mein milte hain. Prediction `leads.db` mein save ho jati hai.
-5. Agar label galat ho to `/correct` se badal sakte hain. Badle hue label se background learning chalti hai. `/outcome` sale ka result save karta hai.
-
-Yeh FastAPI service hai. Browser mein API ka interactive page `http://127.0.0.1:8000/docs` par milta hai.
-
-## Labels aur scoring
-
-| Label | Matlab | Final score |
-| --- | --- | --- |
-| Hot | Customer order ya payment ke liye tayyar lagta hai | 70–100 |
-| Warm | Customer details ya price pooch raha hai | 40 ya zyada, 70 se kam |
-| Cold | Filhaal interest kam hai ya customer mana kar raha hai | 40 se kam |
-
-Text score ka formula `100 × (P(hot) + 0.5 × P(warm))` hai. Model ki probabilities se text score banta hai.
-
-| Activity | Points |
+| Conversation | Expected status |
 | --- | --- |
-| Reply delay 15 minutes ya kam | +10 |
-| Reply delay 1,440 minutes ya zyada | −10 |
-| Message count 3–5 | +5 |
-| Message count 6 ya zyada | +10 |
+| Customer: Hi | Cold |
+| Customer: What is the price? | Warm |
+| Customer: I want to buy today | Hot |
+| Agent: Shall I confirm your order? Customer: OK | Hot |
+| Agent: Would you like more details? Customer: OK | Warm |
+| Customer: I am just passing time | Cold |
+| Customer: No thanks, I am not interested | Cold |
 
-Final score text score aur activity points ka total hai. API ise 0–100 ke andar rakhti hai. Thresholds `app.py` mein `HOT_FROM` aur `WARM_FROM` se set hote hain.
+Yeh examples expected behavior dikhate hain. Actual score trained model, context aur feedback se banta hai. Sirf "OK" se purchase ka yaqeen nahi hota. API replied-to agent question dekhti hai, phir recent customer intent dekhti hai. Context na mile to acknowledgment ko low-intent samajhti hai.
 
-Agar `message_count` na bhejein to API us customer ki saved predictions se count nikalti hai. Agar `reply_delay_minutes` na bhejein aur purani prediction maujood ho to API us prediction ke waqt se guzre minutes use karti hai. Pehli prediction par delay khaali rehta hai.
+## Scoring
 
-`confidence` model ki sab se bari class probability hai. Yeh final score ya sale hone ka percentage nahi hai.
+XLM-RoBERTa har current message ke logits nikalta hai. Conversation logic clear purchase, interest, rejection, browsing, greeting aur acknowledgment ke signals dekhti hai. Ek chhota classification head model logits, resolved intent aur activity features ko combine karta hai.
 
-## Windows par setup
+Final score `100 × (P(hot) + 0.5 × P(warm))` hai. `70` ya zyada Hot, `40` ya zyada Warm, aur baqi Cold hai. `text_score` sirf current message ke base model ka score hai. `behavior_points` purane activity rules ka summary hai. Final score mein behavior contextual head ke features ke zariye shamil hota hai.
 
-Git, Git LFS aur Python 3 chahiye. Model ka size taqreeban 1.1 GB hai, is liye clone aur pehli model download mein waqt lag sakta hai.
+Response mein `label` aur `lead_status` ek hi overall status hain. `message_label` sirf current message ke base model ka top label hai. `message_intent` current text ka detected intent hai. `purchase_intent` context se resolved intent hai. `reason` aur `reply_context` batate hain ke kaunsa evidence use hua. `confidence` contextual head ki sab se bari class probability hai.
 
-PowerShell mein repository clone karein.
+## Setup
 
-```powershell
+Git LFS se `lead_model/model.safetensors` ki full file download honi chahiye. Model taqreeban 1.1 GB hai. Project root se commands chalayein.
+
+```bash
 git lfs install
 git clone https://github.com/accurabillingllc/lead-dl.git
 cd lead-dl
 git lfs pull
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install fastapi uvicorn torch transformers safetensors numpy pandas datasets scikit-learn accelerate
+.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Agar project pehle se computer par hai to us folder mein PowerShell kholein aur clone wala step skip karein. `lead_model/model.safetensors` agar sirf chhoti pointer file ho to `git lfs pull` chalayein.
-
-Virtual environment banayein aur packages install karein.
+Windows PowerShell par virtual environment aur run commands yeh hain.
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install fastapi uvicorn torch transformers safetensors numpy pandas datasets scikit-learn accelerate
-```
-
-Agar `py` command available nahi hai to pehli command mein `python` use karein. PyTorch ka package CPU ya GPU ke mutabiq alag ho sakta hai. Project ke saath fixed dependency versions ki file abhi nahi hai.
-
-Linux ya macOS par environment banane aur packages install karne ke liye yeh commands use kar sakte hain.
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install fastapi uvicorn torch transformers safetensors numpy pandas datasets scikit-learn accelerate
-```
-
-## API chalana
-
-Project ke root folder se PowerShell mein chalayein.
-
-```powershell
 .\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Linux ya macOS par `.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000` use karein.
+API ki interactive docs `http://127.0.0.1:8000/docs` par hain. Model startup par load hota hai. `LEADS_DB_PATH` se database ka absolute path set kar sakte hain. Default `leads.db` project ke working folder mein hai. `LEAD_MODEL_DIR` se model folder set ho sakta hai.
 
-Model startup par load hota hai. Server chalne ke baad `http://127.0.0.1:8000/` par status aur `http://127.0.0.1:8000/docs` par API docs khol sakte hain. Server rokne ke liye terminal mein Ctrl+C dabayein.
+## Predict with conversation context
 
-## API use karna
-
-### Prediction
-
-`POST /predict` ke liye `customer_id` aur `message` zaroori hain. `reply_delay_minutes` aur `message_count` optional hain.
-
-Server chalte waqt doosri PowerShell window mein example chalayein.
-
-```powershell
-$prediction = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/predict' `
-  -ContentType 'application/json' `
-  -Body (@{
-    customer_id = 'C001'
-    message = 'payment kaise karun? main abhi order confirm karta hun'
-  } | ConvertTo-Json)
-
-$prediction
-```
-
-Response kuch is tarah ho sakta hai. Score message aur model ke mutabiq badal sakta hai.
+`POST /predict` ke liye `customer_id` aur `message` zaroori hain. Purane requests bhi chalti hain. Agent ke messages aur exact reply samajhne ke liye `history` aur WhatsApp ke message IDs bhejein.
 
 ```json
 {
-  "id": 1,
+  "customer_id": "C001",
+  "conversation_id": "chat-1",
+  "message_id": "customer-msg-3",
+  "reply_to_message_id": "agent-msg-2",
+  "timestamp": "2026-12-21T10:05:00Z",
+  "message": "OK",
+  "history": [
+    {
+      "role": "customer",
+      "text": "I want to buy today",
+      "message_id": "customer-msg-1",
+      "timestamp": "2026-12-21T10:03:00Z"
+    },
+    {
+      "role": "agent",
+      "text": "Shall I confirm your order?",
+      "message_id": "agent-msg-2",
+      "timestamp": "2026-12-21T10:04:00Z"
+    }
+  ]
+}
+```
+
+History mein current message se pehle ke turns oldest-first bhejein. Roles `customer` aur `agent` hain. `reply_to_message_id` mile to exact target match hota hai. ID na ho to latest agent question aur recent customer intent use ho sakte hain. ID mile magar target na mile to `reply_context` mein `unresolved` aata hai.
+
+History omit karne par API apne SQLite records se recent customer messages leti hai. Agent ke WhatsApp replies tabhi available honge jab caller history bheje. `history: []` bhejne par stored history use nahi hoti.
+
+`conversation_id` omit karne par `customer_id` conversation scope ban jata hai. `message_id` dene par isi customer aur conversation ki repeated request existing prediction ID return karti hai aur training dobara queue nahi hoti. `timestamp` mein timezone dena behtar hai.
+
+`reply_delay_minutes` aur `message_count` optional hain. Delay omit ho to API available agent timestamp, ya pichle message ka waqt use karti hai. Count recent customer messages se nikalta hai. Default context 10 turns aur 1,440 minutes ka idle window hai. Inhein `LEAD_CONTEXT_TURNS` aur `LEAD_CONTEXT_IDLE_MINUTES` se set kar sakte hain. Explicitly replied-to agent message purana ho tab bhi use kiya ja sakta hai.
+
+Example response ke important fields
+
+```json
+{
+  "id": 12,
   "label": "hot",
-  "score": 99.8,
-  "text_score": 99.8,
-  "behavior_points": 0,
-  "message_count": 1,
-  "delay_minutes": null,
-  "confidence": 0.997,
-  "model_version": "dl-v1",
+  "lead_status": "hot",
+  "message_label": "cold",
+  "message_intent": "acknowledgment",
+  "purchase_intent": "purchase",
+  "reason": "Acknowledgment of a purchase question",
+  "context_used": true,
+  "reply_context": "matched",
+  "score": 91.2,
   "training_queued": false
 }
 ```
 
-`id` saved prediction ki ID hai. Isi ID ko feedback ke liye use karein.
+Scores illustrative hain. `reply_context` ki values `matched`, `recent`, `unresolved` ya `none` hain.
 
-### Correct label record karna
+## Corrections aur training
 
-Agar prediction ka label galat ho to `POST /correct` se sahi label save karein.
-
-```powershell
-Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/correct' `
-  -ContentType 'application/json' `
-  -Body (@{ id = $prediction.id; corrected_label = 'hot' } | ConvertTo-Json)
-```
-
-### Sale ka result record karna
-
-`POST /outcome` se usi prediction ka result save karein. Example mein `bought` use hua hai. Sale na ho to `not_bought` likh sakte hain.
-
-```powershell
-Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/outcome' `
-  -ContentType 'application/json' `
-  -Body (@{ id = $prediction.id; outcome = 'bought' } | ConvertTo-Json)
-```
-
-`/correct` se label badalne par background learning queue hoti hai. Label `cold`, `warm` ya `hot` hona chahiye. Agar label pehle se prediction jaisa hai to training queue nahi hoti. Original prediction aur score apni jagah rehte hain. `/outcome` sale ka result save karta hai aur training trigger nahi karta.
-
-`/predict` ka label seedha response mein milta hai. `/correct` apne response mein prediction ki `id` aur corrected `label` bhi deta hai. Agar koi external workflow corrected label aage bhejta hai to woh is response ko use kar sakta hai.
-
-### Endpoint summary
-
-| Method | Path | Kaam |
-| --- | --- | --- |
-| GET | `/` | API status aur model version |
-| POST | `/predict` | Score aur label banakar save karna |
-| POST | `/correct` | Saved prediction ka corrected label rakhna |
-| POST | `/outcome` | Saved prediction ka sale result rakhna |
-| GET | `/training/status` | Background training ki progress aur active revision dekhna |
-
-## Automatic background learning
-
-API aane wale messages ko foran score karke label return karti hai. Agar aap kuch na badlein to label waise hi rehta hai aur us message se training nahi hoti.
-
-1. `/docs` mein `POST /correct` kholein aur **Try it out** par click karein.
-2. `/predict` se mili prediction ki `id` aur sahi `corrected_label` bhejein.
-3. **Execute** ke baad label original prediction se alag ho to background worker classification head update karta hai.
-4. `GET /training/status` mein `pending`, `training`, `active_revision` aur `last_error` dekh sakte hain. Training complete hone par nayi predictions updated head use karti hain.
-
-Misal
+`POST /correct` par prediction ki numeric `id` aur sahi label bhejein.
 
 ```json
 {
@@ -170,76 +118,36 @@ Misal
 }
 ```
 
-Agar message ke saath pehle se confirmed label available hai to `POST /predict` mein optional `confirmed_label` bhi bhej sakte hain. Training tabhi queue hogi jab yeh prediction se alag ho.
+Original label se different correction background training queue karti hai. Unchanged label par training queue nahi hoti. Purani correction original label par wapas karne se us example ko training set se hata kar head rebuild hota hai. Corrected status matching future history turns mein use ho sakta hai jab message IDs available hon.
 
-```json
-{
-  "customer_id": "C001",
-  "message": "Price kya hai?",
-  "confirmed_label": "warm"
-}
-```
+Training sirf corrected examples se contextual head update karti hai. Base Transformer frozen rehta hai. Head aur feedback `leads.db` mein save hote hain. `GET /training/status` se progress dekhein. `POST /outcome` sales result save karta hai aur training trigger nahi karta.
 
-Bina correction ke messages save aur score hote hain, un se training nahi hoti. Agar ek hi prediction ka label dobara badlein to latest correction training mein use hoti hai. Original label par wapas jane se purani correction hata kar head dobara banaya jata hai.
-
-Background worker XLM-RoBERTa ke frozen features par chhota classification head train karta hai. Pura Transformer har message par fine-tune nahi hota. Head ko badle hue labels se dobara banaya jata hai aur complete hone par SQLite mein save karke use kiya jata hai. Restart ke baad bhi saved head load hota hai. Data barhne par rebuild mein zyada waqt lag sakta hai. Corrections ki quality aur model ki performance ko waqt ke saath check karein.
-
-Pehle se maujood valid `corrected_label` records training mein shamil ho sakte hain jab woh original label se alag hon. Purane records ke features na hon to unhein banane mein waqt lag sakta hai.
-
-### VPS par update
-
-Repository update ke baad VPS par project ka naya code pull karke API process restart karein. Wahi permanent `leads.db` rakhein taake purana feedback aur trained head mil sake. Agar database kisi aur jagah hai to `LEADS_DB_PATH` ko uske absolute path par set karein. Ek hi database aur base model ko is service ke liye use karein.
-
-Ek Uvicorn process use karna is setup ke liye munasib hai. Har additional process apna base model aur training worker load karta hai.
+Existing database ko upgrade karte waqt schema automatically extend hota hai. Context head ki nayi version ke liye purani corrections se rebuild ho sakta hai. Purane records mein conversation history na ho to unke current message se features bante hain. Existing database ko preserve karein.
 
 ## Manual Transformer training
 
-`seed_messages.csv` mein 820 generated example messages hain. In mein English, Roman Urdu aur mixed messages shamil hain. Columns `message`, `label` aur `language` hain.
+`seed_messages.csv` mein English, Roman Urdu aur mixed generated examples hain. Apne labeled CSV mein `message,label` columns rakhein. Labels `cold`, `warm` aur `hot` hain. `train_transformer.py` mein `DATA_FILE` set karke run karein.
 
-Apna labeled data use karne ke liye CSV mein kam az kam `message` aur `label` columns rakhein. Labels `cold`, `warm` ya `hot` hon. Misal
-
-```csv
-message,label
-"Please send the invoice",hot
-"Price kya hai?",warm
-"Abhi zaroorat nahi",cold
+```bash
+.venv/bin/python train_transformer.py
 ```
 
-Yeh sirf format ki misal hai. Training ke liye har label ke kaafi examples rakhein taake train aur test split ho sake.
+Script baseline aur XLM-RoBERTa fine-tuning chalati hai. Yeh `lead_model` ki existing files overwrite kar sakti hai. Purana model chahiye ho to pehle copy rakh lein. `make_seed_data.py` demo CSV ko overwrite karke dobara generate karti hai.
 
-Training script mein `DATA_FILE` ko apni CSV ke path par set karein. Phir project root se PowerShell mein chalayein.
+## Files
 
-```powershell
-.\.venv\Scripts\python.exe train_transformer.py
-```
-
-Script duplicate messages hata kar data ka 80% training aur 20% testing ke liye rakhti hai. Pehle TF-IDF aur logistic regression ka baseline chalati hai, phir `xlm-roberta-base` ko fine-tune karti hai. Dono ke classification reports terminal mein aate hain. Training ke liye base model download ho sakta hai. CPU par training mein zyada waqt lag sakta hai.
-
-Training `lead_model` mein model aur tokenizer save karti hai. Is se existing model files overwrite ho sakti hain, is liye purana model chahiye ho to pehle uski copy rakhein.
-
-Demo data dobara generate karne ke liye yeh command hai.
-
-```powershell
-.\.venv\Scripts\python.exe make_seed_data.py
-```
-
-Yeh `seed_messages.csv` ko overwrite karti hai. Apna data rakhna ho to uski copy pehle save karein.
-
-## Files ka matlab
-
-| File ya folder | Kaam |
+| File | Kaam |
 | --- | --- |
-| `app.py` | FastAPI endpoints, scoring rules aur SQLite storage |
-| `online_learning.py` | Background head training aur saved training state |
-| `tests/` | Background learning aur optional real-model integration tests |
-| `lead_model/` | Trained model, tokenizer aur configuration |
-| `lead_model/model.safetensors` | Model weights, Git LFS se milte hain |
-| `train_transformer.py` | Baseline aur Transformer training |
-| `make_seed_data.py` | Demo messages generate karna |
-| `seed_messages.csv` | Generated training examples |
-| `leads.db` | Local predictions aur feedback, zaroorat par create hoti hai |
-| `split-zip.ps1` | Purana ZIP splitting helper, normal API setup ke liye zaroori nahi |
-| `.gitattributes` | Model weights ke liye Git LFS setting |
-| `.gitignore` | Local database, environment aur ZIP files ko Git se exclude karta hai |
+| `app.py` | API, conversation storage aur scoring |
+| `conversation_intent.py` | Intent, reply context aur behavior features |
+| `online_learning.py` | Correction-only background head training aur SQLite migration |
+| `lead_model/` | Base model aur tokenizer |
+| `train_transformer.py` | Manual full-model training |
+| `make_seed_data.py`, `seed_messages.csv` | Generated seed data |
+| `tests/` | Unit aur optional real-model integration tests |
 
-Database customer IDs aur messages bhi save karti hai. `leads.db` local file hai aur repository mein upload nahi hoti.
+Unit tests ke liye `python -m unittest discover -s tests -v` chalayein. Real model test ke liye `RUN_MODEL_TESTS=1` environment variable set karein.
+
+## Test limitations
+
+Intent rules English aur Roman Urdu ki common phrases cover karti hain. Saray expressions cover nahi hote. Representative reviewed conversations se results check karein. Agent questions aur customer replies ki ordering aur timestamps sahi hon to context behtar hota hai.
